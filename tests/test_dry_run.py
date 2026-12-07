@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from test_smoke import make_image, names, organize, run
 
@@ -20,6 +21,7 @@ CHANGING = {
     'move_junk': '--move-junk',
     'move_thumbnails': '--move-thumbnails',
     'move_screenshots': '--move-screenshots',
+    'read_screenshots': '--read-screenshots',
     'move_incomplete': '--move-incomplete',
     'quarantine_ads': '--quarantine-ads',
     'fill_blanks': '--fill-blanks',
@@ -50,6 +52,7 @@ def build(root):
     make_image(day / '46.jpg', taken=datetime.datetime(2020, 1, 1, 12, 0, 0))    # phone thumbnail
     make_image(day / 'Screenshot_20200101-120000.jpg',
                taken=datetime.datetime(2020, 1, 1, 12, 0, 0))                   # screenshot
+    make_image(root / '_screenshots' / 'Screenshot_20191231-120000.png', fmt='PNG')  # read text
     (root / 'media_audit_2019-05-05.xlsx').write_bytes(b'old workbook')          # final check renames
     (root / 'Empty' / 'Inner').mkdir(parents=True)                               # flatten sets aside
 
@@ -78,6 +81,10 @@ class DryRunTests(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix='media-date-organizer-'))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        # --read-screenshots reads with a stand-in for Windows OCR here
+        ocr = mock.patch.object(organize, '_windows_ocr', lambda paths: {p: ('Text', None) for p in paths})
+        ocr.start()
+        self.addCleanup(ocr.stop)
 
     def fresh(self, name):
         root = self.tmp / name

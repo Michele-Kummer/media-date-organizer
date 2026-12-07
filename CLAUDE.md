@@ -13,6 +13,7 @@ media-date-organizer makes sure every photo and video in a folder has a readable
 | `.claude-plugin/` | `plugin.json` (lists the skills and commands) and `marketplace.json`. A new skill or command must be added to `plugin.json`. |
 | `skills/media-date-organizer/scripts/organize.py` | The core tool, about 3,500 lines. Every phase is a function here. |
 | `skills/media-date-organizer/scripts/Cleanup-Pictures.ps1` | Moves PNG, BMP and WebP originals left after conversion into `_converted` and empty folders into `_empty_folders`. Takes `-Path` and `-Apply`. |
+| `skills/media-date-organizer/scripts/Read-ScreenshotText.ps1` | Reads the text in pictures with the OCR built into Windows, for `organize.py --read-screenshots`. Needs Windows PowerShell 5.1 (`powershell.exe`), which can load the WinRT OCR types; `pwsh` cannot. |
 | `skills/media-date-organizer/scripts/Write-AuditLog.ps1` | Helper that records the PowerShell script's output in the audit workbook via `organize.py --audit-log`. |
 | `skills/find-duplicates/scripts/find_duplicates.py` | Report-only duplicate finder. Imports `organize.py` from the sibling skill, so the two must stay side by side. |
 | `skills/*/SKILL.md` | The instructions Claude reads for each skill (`media-date-organizer`, `final-check-report`, `find-duplicates`). |
