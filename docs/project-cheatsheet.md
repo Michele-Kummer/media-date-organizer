@@ -40,6 +40,9 @@ py skills\media-date-organizer\scripts\organize.py --root $root --move-screensho
 py skills\media-date-organizer\scripts\organize.py --root $root --sort-pictures
 py skills\media-date-organizer\scripts\organize.py --root $root --sort-pictures --apply
 
+py skills\media-date-organizer\scripts\organize.py --root $root --read-screenshots
+py skills\media-date-organizer\scripts\organize.py --root $root --read-screenshots --apply
+
 py skills\media-date-organizer\scripts\organize.py --root $root --convert-png
 py skills\media-date-organizer\scripts\organize.py --root $root --convert-png --apply
 

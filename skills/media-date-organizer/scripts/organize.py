@@ -77,6 +77,16 @@ and a summary of every phase's counts and problems is printed at the end):
                         subfolders. One with no Date Taken yet is left where
                         it is and listed. Nothing is deleted.
     --sort-pictures     Shorthand for --move-screenshots --move-thumbnails.
+    --read-screenshots  Optional; not part of --all. Read the text in every
+                        picture in "_screenshots" with the OCR built into
+                        Windows, on this PC with no internet connection, and
+                        save it in _screenshots/ScreenshotText.csv (name,
+                        text, date read, size and modified time). A
+                        screenshot already in that file and unchanged since
+                        is skipped. One with no text gets an empty row; one
+                        that cannot be read is listed as FAILED and tried
+                        again next run. The screenshots are not changed or
+                        moved. Run it after --move-screenshots.
     --audit             Audit dates: scan and write audit XLSX; make no
                         changes. Photos and videos are found in the root and
                         every subfolder at any depth. --report-only is the old
@@ -343,6 +353,7 @@ for HEIC and video files. Install with `winget install OliverBetz.ExifTool`.
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime
 import filecmp
 import io
@@ -354,6 +365,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import traceback
 from collections import Counter
 from typing import Optional
@@ -714,6 +726,8 @@ THUMBNAILS_DIR = '_thumbnails'
 # subfolders, so they can be looked through apart from the photos. Every
 # phase ignores it.
 SCREENSHOTS_DIR = '_screenshots'
+# File inside _screenshots that --read-screenshots saves the text it read in
+SCREENSHOT_TEXT_CSV = 'ScreenshotText.csv'
 
 # Folder inside root that --convert-webp moves each WebP into, with no
 # subfolders, once its JPEG is confirmed to be the same picture. Kept, not
@@ -2209,7 +2223,8 @@ def _count_files(folder: str, skip_holding: bool = False) -> int:
     for _dirpath, dirs, files in os.walk(folder):
         if skip_holding:
             dirs[:] = [d for d in dirs if d not in HOLDING_DIRS]
-        n += len(files)
+        # The OCR text --read-screenshots saves is not a leftover file
+        n += sum(1 for f in files if f != SCREENSHOT_TEXT_CSV)
     return n
 
 
@@ -3125,6 +3140,157 @@ def move_screenshots(root: str, dry_run: bool = False) -> dict:
     return dict(counts)
 
 
+# Pictures in _screenshots that --read-screenshots reads the text in
+OCR_EXTS = SCREENSHOT_EXTS + ('.bmp', '.gif', '.tif', '.tiff', '.webp')
+SCREENSHOT_TEXT_COLUMNS = ('Name', 'Text', 'Date read', 'Size', 'Modified')
+# Screenshots read per call of the OCR helper; the CSV is saved after each,
+# so a run stopped part way keeps what it has read
+OCR_BATCH = 100
+_OCR_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Read-ScreenshotText.ps1')
+
+
+class OcrUnavailable(Exception):
+    """The OCR engine could not be started at all (as opposed to one picture
+    that could not be read)."""
+
+
+def _windows_ocr(paths: list) -> dict:
+    """Read the text in each picture with the OCR built into Windows, on this
+    PC with no internet connection. Returns {path: (text, error)}, where
+    error is None when the picture was read (text may be ''). Raises
+    OcrUnavailable when Windows OCR cannot be used at all."""
+    # Only Windows PowerShell 5.1 can load the WinRT OCR types; pwsh cannot
+    exe = shutil.which('powershell') if os.name == 'nt' else None
+    if not exe:
+        raise OcrUnavailable('Windows OCR needs Windows PowerShell (powershell.exe), '
+                             'which is only on Windows')
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.txt', delete=False) as f:
+        f.write('\n'.join(paths))
+        listfile = f.name
+    try:
+        r = subprocess.run([exe, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', _OCR_SCRIPT,
+                            '-ListFile', listfile],
+                           capture_output=True, timeout=60 + 10 * len(paths))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise OcrUnavailable(f'Windows OCR did not run: {e}')
+    finally:
+        os.unlink(listfile)
+    if r.returncode != 0:
+        err = r.stderr.decode('utf-8', 'replace').strip() or f'exit code {r.returncode}'
+        raise OcrUnavailable(f'Windows OCR did not run: {err}')
+    found = {}
+    for line in r.stdout.decode('utf-8', 'replace').splitlines():
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        found[item['path']] = (item.get('text') or '', item.get('error'))
+    return {p: found.get(p, ('', 'no result from Windows OCR')) for p in paths}
+
+
+def _read_screenshot_text(csv_path: str) -> dict:
+    """The rows of ScreenshotText.csv, keyed by lowercased name."""
+    rows = {}
+    if os.path.isfile(csv_path):
+        with open(csv_path, newline='', encoding='utf-8-sig') as f:
+            for row in csv.DictReader(f):
+                if row.get('Name'):
+                    rows[row['Name'].lower()] = {c: row.get(c) or '' for c in SCREENSHOT_TEXT_COLUMNS}
+    return rows
+
+
+def _write_screenshot_text(csv_path: str, rows: dict) -> None:
+    # utf-8-sig so Excel opens the text with its accents and symbols intact
+    with open(csv_path, 'w', newline='', encoding='utf-8-sig') as f:
+        w = csv.DictWriter(f, fieldnames=SCREENSHOT_TEXT_COLUMNS)
+        w.writeheader()
+        for key in sorted(rows):
+            w.writerow(rows[key])
+
+
+def read_screenshots(root: str, dry_run: bool = False, ocr=None) -> dict:
+    """Read the text in every picture in root/_screenshots with OCR and save it
+    beside them in _screenshots/ScreenshotText.csv: one row per screenshot
+    with its name, the text read, the date it was read, and its size and
+    modified time when read. A screenshot already in the file and unchanged
+    since is skipped, so a second run only reads new ones. One with no text
+    found gets a row with empty text; one that cannot be read is listed as
+    FAILED, gets no row (so the next run tries it again), and does not stop
+    the run. The screenshots themselves are not changed, converted or
+    moved. Optional and not part of --all; run it after --move-screenshots.
+    ocr (for tests) takes a list of paths and returns {path: (text, error)};
+    by default it is Windows' own OCR, which runs on this PC only."""
+    counts = Counter()
+    folder = os.path.join(root, SCREENSHOTS_DIR)
+    if not os.path.isdir(folder):
+        print(f"NOTE: no {SCREENSHOTS_DIR} folder in {root}; run --move-screenshots first", file=sys.stderr)
+        return dict(counts)
+    csv_path = os.path.join(folder, SCREENSHOT_TEXT_CSV)
+    try:
+        rows = _read_screenshot_text(csv_path)
+    except (OSError, csv.Error, UnicodeDecodeError) as e:
+        counts['failed'] += 1
+        print(f"FAILED to read {SCREENSHOT_TEXT_CSV}: {e}", file=sys.stderr)
+        return dict(counts)
+
+    todo = []
+    for name in sorted(os.listdir(folder)):
+        # Windows OCR needs a full path with backslashes
+        full = os.path.abspath(os.path.join(folder, name))
+        if not os.path.isfile(full) or os.path.splitext(name)[1].lower() not in OCR_EXTS:
+            continue
+        st = os.stat(full)
+        stamp = (str(st.st_size), datetime.datetime.fromtimestamp(st.st_mtime).strftime('%Y-%m-%d %H:%M:%S'))
+        old = rows.get(name.lower())
+        if old and (old['Size'], old['Modified']) == stamp:
+            counts['already-read'] += 1
+            continue
+        todo.append((name, full, stamp, old is not None))
+    if dry_run:
+        for name, _full, _stamp, changed in todo:
+            counts['would-read'] += 1
+            print(f"WOULD READ{' (changed since it was read)' if changed else ''}: {name}")
+        return dict(counts)
+    if not todo:
+        return dict(counts)
+    try:
+        # Find out now, before any OCR, if the file is open in Excel
+        if os.path.isfile(csv_path):
+            open(csv_path, 'a').close()
+    except OSError as e:
+        counts['failed'] += len(todo)
+        print(f"FAILED: cannot write {SCREENSHOT_TEXT_CSV} ({e}); close it in Excel and run again", file=sys.stderr)
+        return dict(counts)
+
+    ocr = ocr or _windows_ocr
+    for start in range(0, len(todo), OCR_BATCH):
+        batch = todo[start:start + OCR_BATCH]
+        try:
+            results = ocr([full for _name, full, _stamp, _changed in batch])
+        except OcrUnavailable as e:
+            counts['failed'] += len(todo) - start
+            print(f"FAILED: could not read the text in {len(todo) - start:,} screenshot(s): {e}", file=sys.stderr)
+            break
+        when = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        for name, full, (size, modified), _changed in batch:
+            text, error = results.get(full, ('', 'no result from OCR'))
+            if error:
+                counts['failed'] += 1
+                print(f"FAILED to read the text in {name}: {' '.join(error.split())}", file=sys.stderr)
+                continue
+            text = text.strip()
+            rows[name.lower()] = {'Name': name, 'Text': text, 'Date read': when,
+                                  'Size': size, 'Modified': modified}
+            if text:
+                counts['read'] += 1
+                print(f"READ: {name} ({len(text):,} characters)")
+            else:
+                counts['read-no-text'] += 1
+                print(f"READ (no text found): {name}")
+        _write_screenshot_text(csv_path, rows)
+    return dict(counts)
+
+
 # ---------------- Reporting ----------------
 
 def write_xlsx(root: str, plan: list, output: str) -> None:
@@ -3278,7 +3444,7 @@ def append_audit_log(xlsx: str, started: datetime.datetime, runs: list) -> None:
 # in the root the other phases no longer see them).
 PHASE_ORDER = ('fix_extensions', 'move_junk', 'move_incomplete', 'quarantine_ads', 'convert_bmp', 'convert_webp',
                'fill_blanks', 'convert_png',
-               'move_thumbnails', 'move_screenshots', 'apply_moves', 'compare_collisions', 'visual_compare', 'sync_timestamps', 'flatten',
+               'move_thumbnails', 'move_screenshots', 'read_screenshots', 'apply_moves', 'compare_collisions', 'visual_compare', 'sync_timestamps', 'flatten',
                'opposite_type', 'other_year', 'find_plists', 'final_check')
 ALL_PHASES = ('fix_extensions', 'move_junk', 'move_incomplete', 'fill_blanks', 'convert_png', 'sync_timestamps')
 # Phases that only report. Every other phase changes files, and only when
@@ -3355,6 +3521,8 @@ def _run_phase(phase: str, args) -> dict:
         return move_thumbnails(args.root, dry_run)
     if phase == 'move_screenshots':
         return move_screenshots(args.root, dry_run)
+    if phase == 'read_screenshots':
+        return read_screenshots(args.root, dry_run)
     if phase == 'move_incomplete':
         return move_incomplete(args.root, dry_run)
     if phase == 'quarantine_ads':
@@ -3437,6 +3605,7 @@ def main(argv=None):
     ap.add_argument('--move-thumbnails', action='store_true', help='Move every thumbnail that already has a Date Taken (a phone gallery thumbnail such as 1234.jpg, or a backup thumbnail named IMG_1234_thumb.jpg or thumb_IMG_1234.jpg or kept in a .thumbnails or Thumbs folder; each at most 1024 pixels, with no camera info), and every thumbnail cache file (.ithmb, .thumbdata), from the root and every subfolder straight into a _thumbnails folder, with no subfolders, to compare with your photos. A thumbnail with no Date Taken yet is left where it is and listed: run --fill-blanks first so it keeps its folder\'s date. Nothing is deleted. Not part of --all; add it to include it, and it runs after --fill-blanks.')
     ap.add_argument('--move-screenshots', action='store_true', help='Move every screenshot (PNG, JPEG or HEIC with no camera info, named as phones and computers name screenshots, such as Screenshot_20231220-142355.png or Screen Shot 2023-12-20 at 2.23.55 PM.png, or tagged "Screenshot" as iPhone screenshots are) that already has a Date Taken from the root and every subfolder straight into a _screenshots folder, with no subfolders. One with no Date Taken yet is left where it is and listed: run --fill-blanks first. Nothing is deleted. Not part of --all; add it to include it, and it runs after --fill-blanks.')
     ap.add_argument('--sort-pictures', action='store_true', help='Shorthand for --move-screenshots --move-thumbnails: sort screenshots into _screenshots and thumbnails into _thumbnails. Not part of --all; add it to include it.')
+    ap.add_argument('--read-screenshots', action='store_true', help='Read the text in every picture in _screenshots with the OCR built into Windows, on this PC with no internet connection, and save it in _screenshots/ScreenshotText.csv with a row for each screenshot (name, text, date read). A screenshot already in that file and unchanged since is skipped, so a second run only reads new ones. One with no text gets an empty row; one that cannot be read is listed as FAILED and does not stop the run. The screenshots are not changed or moved. Not part of --all; add it to include it, and it runs after --move-screenshots.')
     ap.add_argument('--apply', action='store_true', help='Make the changes. Without it, every phase that writes, converts, moves, renames or deletes files only lists what it would do, and changes nothing.')
     ap.add_argument('--dry-run', action='store_true', help='Preview without changing anything. This is the default; the option is kept so older command lines still work. Cannot be combined with --apply.')
     ap.add_argument('--xlsx', help='Audit workbook filename (relative to root). Defaults to <root folder name>_<photos|videos>_media_audit_<today>.xlsx (2014_videos_media_audit_2026-10-07.xlsx), so each folder and each day gets its own workbook. Every run appends what it did to the Run log and Run counts sheets.')
