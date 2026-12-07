@@ -24,6 +24,7 @@ Show the user the list below as it is, then ask which one they want to do and fo
 | See which screenshots and thumbnails (phone and backup) would be sorted into their own folders, once their dates are written (changes nothing) | `/sort-pictures D:\Pictures\2026` |
 | Then move them into `_screenshots` and `_thumbnails` | `/sort-pictures D:\Pictures\2026 --apply` |
 | Read the text in the screenshots in `_screenshots` with OCR, on this PC | `Read the text in the screenshots in D:\Pictures\2026` |
+| Then group the screenshots into folders by category (Food, Coupons, Weather, and more) | `Group the screenshots in D:\Pictures\2026 into categories` |
 
 **Check, without changing anything**
 
