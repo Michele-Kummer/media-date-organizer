@@ -57,7 +57,7 @@ class FixExtensionsTests(unittest.TestCase):
         (self.day).mkdir(parents=True)
         (self.day / 'empty.jpg').write_bytes(b'')
         (self.day / 'IMG_E1.JPG').write_text('<?xml version="1.0"?><plist version="1.0"></plist>')
-        (self.day / 'burst.heic').write_bytes(b'\x00\x00\x00\x18ftyphevc' + b'\x00' * 40)
+        (self.day / 'photo.jpg').write_bytes(b'\x00\x00\x00\x18ftypavif' + b'\x00' * 40)
         (self.day / 'song.m4a').write_bytes(b'\x00\x00\x00\x18ftypM4A ' + b'\x00' * 40)
         make_image(self.day / 'notes.txt', fmt='JPEG')
         before = snapshot(self.root)
@@ -67,7 +67,20 @@ class FixExtensionsTests(unittest.TestCase):
         self.assertEqual(snapshot(self.root), before, out)
         self.assertIn('EMPTY (0 bytes', out)
         self.assertIn('NOT MEDIA (plist', out)
-        self.assertIn('UNKNOWN FORMAT (left alone): ' + os.path.join('2020-01-01', 'burst.heic'), out)
+        self.assertIn('UNKNOWN FORMAT (left alone): ' + os.path.join('2020-01-01', 'photo.jpg'), out)
+
+    def test_a_heif_burst_is_a_photo_not_a_video(self):
+        # #59: the hevc brand is a HEIF image sequence, so a burst named .heic
+        # is already right, and one named .mp4 is renamed to .heic
+        self.day.mkdir(parents=True)
+        (self.day / 'burst.heic').write_bytes(b'\x00\x00\x00\x18ftyphevc' + b'\x00' * 40)
+        (self.day / 'burst2.mp4').write_bytes(b'\x00\x00\x00\x18ftypheis' + b'\x00' * 40)
+
+        code, out = run(self.root, '--fix-extensions', '--apply')
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('UNKNOWN FORMAT', out)
+        self.assertEqual(names(self.day), ['burst.heic', 'burst2.heic'])
+
 
     def test_knows_the_older_video_formats(self):
         self.day.mkdir(parents=True)
@@ -98,6 +111,37 @@ class FixExtensionsTests(unittest.TestCase):
         self.assertEqual(names(self.day), ['img_20200101_090000.jpg'])
         taken = organize.read_metadata(str(self.day / 'IMG_20200101_090000.JPG'), '.jpg')['date_taken']
         self.assertEqual(taken, datetime.datetime(2020, 1, 1, 9, 0, 0))
+
+
+class DetectTypeBrandTests(unittest.TestCase):
+    """#59: detect_type names the container by its ftyp brand, and an
+    unknown brand is None rather than .mp4."""
+
+    def setUp(self):
+        self.dir = pathlib.Path(tempfile.mkdtemp(prefix='media-date-organizer-'))
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def detect(self, brand):
+        path = self.dir / 'file'
+        path.write_bytes(b'\x00\x00\x00\x18ftyp' + brand + b'\x00' * 20)
+        return organize.detect_type(str(path))
+
+    def test_heif_brands_are_heic(self):
+        for brand in (b'heic', b'heix', b'mif1', b'msf1', b'hevc', b'hevx', b'heim', b'heis'):
+            with self.subTest(brand=brand):
+                self.assertEqual(self.detect(brand), '.heic')
+
+    def test_video_brands(self):
+        for brand, ext in ((b'qt  ', '.mov'), (b'mp42', '.mp4'), (b'isom', '.mp4'),
+                           (b'avc1', '.mp4'), (b'XAVC', '.mp4'), (b'M4V ', '.m4v'),
+                           (b'3g2a', '.3g2'), (b'3gp4', '.3gp')):
+            with self.subTest(brand=brand):
+                self.assertEqual(self.detect(brand), ext)
+
+    def test_unknown_brands_are_none(self):
+        for brand in (b'avif', b'avis', b'M4A ', b'crx '):
+            with self.subTest(brand=brand):
+                self.assertIsNone(self.detect(brand))
 
 
 class MoveJunkTests(unittest.TestCase):

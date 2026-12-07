@@ -372,8 +372,17 @@ except ImportError:
 
 # ---------------- Format detection ----------------
 
+# ftyp brands, the four bytes after 'ftyp'. A HEIF image sequence (an iPhone
+# burst) uses the hev* brands. The MP4 list holds the brands cameras and
+# phones write; any other brand (AVIF, M4A audio, ...) is not named.
+_HEIF_BRANDS = (b'heic', b'heix', b'mif1', b'msf1', b'hevc', b'hevx', b'heim', b'heis')
+_MP4_BRANDS = (b'mp41', b'mp42', b'isom', b'iso2', b'iso4', b'iso5', b'iso6',
+               b'avc1', b'mmp4', b'MSNV', b'XAVC')
+
+
 def detect_type(path: str) -> Optional[str]:
-    """Return the canonical lowercase extension (with dot) or None."""
+    """Return the canonical lowercase extension (with dot) or None. A file
+    whose container brand is not known (an AVIF photo) is None, not .mp4."""
     try:
         with open(path, 'rb') as f:
             h = f.read(16)
@@ -393,11 +402,11 @@ def detect_type(path: str) -> Optional[str]:
         return '.tif'
     if h[4:8] == b'ftyp':
         brand = h[8:12]
-        if brand in (b'heic', b'heix', b'mif1', b'msf1'):
+        if brand in _HEIF_BRANDS:
             return '.heic'
         if brand == b'qt  ':
             return '.mov'
-        if brand in (b'mp42', b'mp41', b'isom'):
+        if brand in _MP4_BRANDS:
             return '.mp4'
         if brand.startswith(b'M4V'):
             return '.m4v'
@@ -405,7 +414,7 @@ def detect_type(path: str) -> Optional[str]:
             return '.3g2'
         if brand.startswith(b'3g'):
             return '.3gp'
-        return '.mp4'
+        return None
     if h[:4] == b'RIFF' and h[8:12] == b'WEBP':
         return '.webp'
     return None
@@ -2699,23 +2708,6 @@ _RENAMEABLE_EXTS = (MEDIA_EXTS | set(CAMCORDER_EXTS)
                     | {e for same in EXT_EQUIVALENTS.values() for e in same} | {''})
 
 
-# ftyp brands detect_type names on purpose. Any other brand (a HEIF burst,
-# an AVIF photo) comes back as .mp4 by default (BUG-04), so --fix-extensions
-# leaves those files alone rather than rename a photo to .mp4.
-_KNOWN_FTYP_BRANDS = (b'heic', b'heix', b'mif1', b'msf1', b'qt  ', b'mp41', b'mp42', b'isom')
-
-
-def _unknown_ftyp_brand(path: str) -> bool:
-    try:
-        with open(path, 'rb') as f:
-            h = f.read(12)
-    except OSError:
-        return False
-    brand = h[8:12]
-    return (h[4:8] == b'ftyp' and brand not in _KNOWN_FTYP_BRANDS
-            and not brand.startswith((b'M4V', b'3g')))
-
-
 def _detect_format(path: str) -> Optional[str]:
     """detect_type, plus the camcorder and older video formats that only
     --fix-extensions and --flatten deal with (M2TS, MPEG, WMV, AVI)."""
@@ -2778,8 +2770,6 @@ def fix_extensions(root: str, dry_run: bool = False) -> dict:
                     print(f"EMPTY (0 bytes, left for --move-incomplete): {rel}", file=sys.stderr)
                 continue
             real = _detect_format(full)
-            if real == '.mp4' and _unknown_ftyp_brand(full):
-                real = None
             if real is None:
                 kind = not_media_kind(full)
                 if kind:
