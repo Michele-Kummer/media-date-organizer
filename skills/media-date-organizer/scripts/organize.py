@@ -87,6 +87,21 @@ and a summary of every phase's counts and problems is printed at the end):
                         that cannot be read is listed as FAILED and tried
                         again next run. The screenshots are not changed or
                         moved. Run it after --move-screenshots.
+    --categorize-screenshots
+                        Optional; not part of --all. Move each screenshot in
+                        "_screenshots" into a folder for its category inside
+                        it, using the text --read-screenshots saved. The
+                        categories are checked in this order, and one that
+                        fits more than one goes into the first: Parenting,
+                        SelfHelp, Food, Coupons, TextMessages, Health,
+                        LooksLikePhoto, SecurityCamera, Weather, and
+                        FacebookPosts. Most are found by words in the text;
+                        LooksLikePhoto and SecurityCamera also look at the
+                        picture. One that fits none stays in _screenshots
+                        (UNCATEGORIZED); one not read yet stays (LEFT). A
+                        name already taken in the category folder is a
+                        COLLISION and the file stays. Nothing is deleted.
+                        Run it after --read-screenshots.
     --audit             Audit dates: scan and write audit XLSX; make no
                         changes. Photos and videos are found in the root and
                         every subfolder at any depth. --report-only is the old
@@ -2327,6 +2342,14 @@ def final_check(root: str, own_xlsx: Optional[str] = None, dry_run: bool = False
                 year[key] += n
                 rel = os.path.relpath(os.path.join(dirpath, d), root).replace(os.sep, '/')
                 print(f"{tag}: {rel} ({n:,} file(s))")
+                if d == SCREENSHOTS_DIR:
+                    # How many --categorize-screenshots put in each category
+                    for _label, sub, _fits in SCREENSHOT_CATEGORIES:
+                        cat = os.path.join(dirpath, d, sub)
+                        n = _count_files(cat) if os.path.isdir(cat) else 0
+                        if n:
+                            year[f'screenshots-{_category_key(sub)}'] += n
+                            print(f"SCREENSHOT CATEGORY {sub}: {rel}/{sub} ({n:,} file(s))")
             dirs[:] = [d for d in dirs if d not in HOLDING_DIRS]
         for rel in found[label][minor]:
             print(f"{minor.upper()} IN {major.upper()} FOLDER: {rel}")
@@ -3199,6 +3222,13 @@ def _read_screenshot_text(csv_path: str) -> dict:
     return rows
 
 
+def _screenshot_stamp(full: str) -> tuple:
+    """The size and modified time ScreenshotText.csv records for a picture,
+    to tell whether it has changed since its text was read."""
+    st = os.stat(full)
+    return (str(st.st_size), datetime.datetime.fromtimestamp(st.st_mtime).strftime('%Y-%m-%d %H:%M:%S'))
+
+
 def _write_screenshot_text(csv_path: str, rows: dict) -> None:
     # utf-8-sig so Excel opens the text with its accents and symbols intact
     with open(csv_path, 'w', newline='', encoding='utf-8-sig') as f:
@@ -3239,8 +3269,7 @@ def read_screenshots(root: str, dry_run: bool = False, ocr=None) -> dict:
         full = os.path.abspath(os.path.join(folder, name))
         if not os.path.isfile(full) or os.path.splitext(name)[1].lower() not in OCR_EXTS:
             continue
-        st = os.stat(full)
-        stamp = (str(st.st_size), datetime.datetime.fromtimestamp(st.st_mtime).strftime('%Y-%m-%d %H:%M:%S'))
+        stamp = _screenshot_stamp(full)
         old = rows.get(name.lower())
         if old and (old['Size'], old['Modified']) == stamp:
             counts['already-read'] += 1
@@ -3288,6 +3317,186 @@ def read_screenshots(root: str, dry_run: bool = False, ocr=None) -> dict:
                 counts['read-no-text'] += 1
                 print(f"READ (no text found): {name}")
         _write_screenshot_text(csv_path, rows)
+    return dict(counts)
+
+
+# ---------------- Group screenshots into categories ----------------
+
+def _words(*patterns):
+    """A category test that fits when the text read holds any of patterns
+    (regular expressions), each matched as whole words with case ignored."""
+    rx = re.compile(r'(?<!\w)(?:' + '|'.join(patterns) + r')(?!\w)', re.IGNORECASE)
+    return lambda text, picture: bool(rx.search(text))
+
+
+# The date and time a security camera burns into its picture, with seconds:
+# 2023-12-20 14:23:55, 12/20/2023 02:23:55 PM, 2023-12-20 Wed 14:23:55
+_CAMERA_TIME_RE = re.compile(
+    r'(?<!\d)(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4})\s*'
+    r'(?:[A-Za-z]{3}\s+)?\d{1,2}:\d{2}:\d{2}(?!\d)')
+# Words a security camera app or camera puts on the screen
+_security_words = _words(r'arlo', r'wyze', r'eufy(?:cam)?', r'blink camera', r'nest cam', r'ring doorbell',
+                         r'video doorbell', r'doorbell', r'security camera', r'live view', r'motion detected',
+                         r'person detected', r'motion alert', r'cam\s?\d{1,2}', r'camera\s?\d{1,2}')
+# A screenshot of a photo has at most this many words read in it
+PHOTO_MAX_WORDS = 5
+# Shades a picture shrunk to 64 x 64 (16 shades a channel) must have to look
+# like a photo, and the share of it one shade may cover at most: a phone or
+# computer screen is mostly flat background
+PHOTO_MIN_COLORS = 200
+PHOTO_MAX_FLAT = 0.2
+
+
+def _photo_like(full: str) -> bool:
+    """True when the picture looks like a photo rather than a phone or
+    computer screen: many shades and no large flat background."""
+    if not HAS_PIL:
+        return False
+    try:
+        with Image.open(full) as img:
+            small = img.convert('RGB').resize((64, 64)).point(lambda v: v & 0xF0)
+    except Exception:
+        return False
+    colors = small.getcolors(64 * 64)
+    return len(colors) >= PHOTO_MIN_COLORS and max(colors)[0] <= PHOTO_MAX_FLAT * 64 * 64
+
+
+class _Picture:
+    """A screenshot's picture, looked at only when a category needs it."""
+
+    def __init__(self, full: str):
+        self.full = full
+        self._photo_like = None
+
+    @property
+    def photo_like(self) -> bool:
+        if self._photo_like is None:
+            self._photo_like = _photo_like(self.full)
+        return self._photo_like
+
+
+def _security_camera(text: str, picture: _Picture) -> bool:
+    """A security camera app's words, or a camera's burnt in date and time
+    on a picture that looks like a photo."""
+    return _security_words(text, picture) or (bool(_CAMERA_TIME_RE.search(text)) and picture.photo_like)
+
+
+def _looks_like_photo(text: str, picture: _Picture) -> bool:
+    """A picture that looks like a photo, with little text read in it and no
+    sign of a security camera."""
+    return (len(re.findall(r'\w+', text)) <= PHOTO_MAX_WORDS and not _CAMERA_TIME_RE.search(text)
+            and not _security_words(text, picture) and picture.photo_like)
+
+
+# The categories --categorize-screenshots sorts screenshots into, in the
+# order they are checked: one that fits more than one goes into the first.
+# Each is (name, folder inside _screenshots, test); a test takes the text
+# read in the screenshot and its _Picture. Add or move a category here.
+SCREENSHOT_CATEGORIES = (
+    ('Parenting', 'Parenting',
+     _words(r'parent(?:s|ing|hood)', r'toddlers?', r'your (?:child|kids?|baby)', r'children', r'newborns?',
+            r'tantrums?', r'bedtime routine', r'potty training', r'breastfeeding', r'daycare', r'preschool')),
+    ('Self help', 'SelfHelp',
+     _words(r'self[- ]?(?:help|care|esteem|worth|love|improvement)', r'mindset', r'mindfulness', r'gratitude',
+            r'affirmations?', r'motivation(?:al)?', r'boundaries', r'personal growth', r'inner peace',
+            r'journaling', r'manifest(?:ing|ation)')),
+    ('Food', 'Food',
+     _words(r'recipes?', r'ingredients', r'tbsp', r'tsp', r'tablespoons?', r'teaspoons?', r'preheat',
+            r'bake', r'baking', r'servings', r'prep time', r'cook time', r'oven',
+            r'cups? (?:of )?(?:flour|sugar|milk|butter|water)')),
+    ('Coupons', 'Coupons',
+     _words(r'coupons?', r'\d+\s?% off', r'\$\d+(?:\.\d{2})? off', r'promo code', r'discount code',
+            r'offer code', r'bogo', r'buy one,? get one', r'offer valid', r'redeem', r'save \$\d+')),
+    ('Text messages', 'TextMessages',
+     _words(r'imessage', r'text message', r'delivered', r'read \d{1,2}:\d{2}(?:\s?[ap]m)?', r'type a message',
+            r'sms', r'mms', r'rcs message')),
+    ('Health', 'Health',
+     _words(r'doctor', r'symptoms?', r'blood pressure', r'heart rate', r'medications?', r'prescriptions?',
+            r'pharmacy', r'diagnosis', r'mychart', r'patient', r'lab results', r'vaccines?', r'dosage',
+            r'\d+\s?mg')),
+    ('Appears to be a photo', 'LooksLikePhoto', _looks_like_photo),
+    ('Security camera', 'SecurityCamera', _security_camera),
+    ('Weather', 'Weather',
+     _words(r'weather', r'forecast', r'humidity', r'precipitation', r'uv index', r'feels like',
+            r'chance of rain', r'wind chill', r'heat index', r'dew point', r'\d+\s?°[FC]?', r'\d+\s?mph')),
+    ('Facebook posts', 'FacebookPosts',
+     _words(r'facebook', r'like\s+comment\s+share', r'write a comment', r'most relevant', r'view more comments',
+            r'see translation', r'shared a (?:post|memory)')),
+)
+
+
+def _category_key(folder: str) -> str:
+    """The count name for a category folder: SelfHelp -> self-help."""
+    return re.sub(r'(?<!^)(?=[A-Z])', '-', folder).lower()
+
+
+def screenshot_category(text: str, full: str) -> Optional[tuple]:
+    """The first category in SCREENSHOT_CATEGORIES the screenshot at full,
+    with text read in it, fits, as (name, folder); or None."""
+    picture = _Picture(full)
+    for label, folder, fits in SCREENSHOT_CATEGORIES:
+        if fits(text or '', picture):
+            return label, folder
+    return None
+
+
+def categorize_screenshots(root: str, dry_run: bool = False) -> dict:
+    """Move each screenshot in root/_screenshots into a folder for its
+    category inside _screenshots (see SCREENSHOT_CATEGORIES), using the text
+    --read-screenshots saved in ScreenshotText.csv. One that fits no
+    category stays in _screenshots and is listed as UNCATEGORIZED; one whose
+    text has not been read, or that changed since it was read, stays and is
+    listed as LEFT. A name already taken in the category folder is a
+    COLLISION and the file stays. Nothing is deleted. Optional and not part
+    of --all; run it after --read-screenshots."""
+    counts = Counter()
+    folder = os.path.join(root, SCREENSHOTS_DIR)
+    if not os.path.isdir(folder):
+        print(f"NOTE: no {SCREENSHOTS_DIR} folder in {root}; run --move-screenshots first", file=sys.stderr)
+        return dict(counts)
+    try:
+        rows = _read_screenshot_text(os.path.join(folder, SCREENSHOT_TEXT_CSV))
+    except (OSError, csv.Error, UnicodeDecodeError) as e:
+        counts['failed'] += 1
+        print(f"FAILED to read {SCREENSHOT_TEXT_CSV}: {e}", file=sys.stderr)
+        return dict(counts)
+    verb = 'WOULD MOVE' if dry_run else 'MOVED'
+    for name in sorted(os.listdir(folder)):
+        full = os.path.join(folder, name)
+        if not os.path.isfile(full) or os.path.splitext(name)[1].lower() not in OCR_EXTS:
+            continue
+        row = rows.get(name.lower())
+        if row is None:
+            counts['left-not-read'] += 1
+            print(f"LEFT (no text read yet; run --read-screenshots first): {name}", file=sys.stderr)
+            continue
+        if (row['Size'], row['Modified']) != _screenshot_stamp(full):
+            counts['left-changed'] += 1
+            print(f"LEFT (changed since its text was read; run --read-screenshots first): {name}", file=sys.stderr)
+            continue
+        found = screenshot_category(row['Text'], full)
+        if found is None:
+            counts['uncategorized'] += 1
+            print(f"UNCATEGORIZED: {name}")
+            continue
+        label, sub = found
+        rel_dst = os.path.join(SCREENSHOTS_DIR, sub, name)
+        dst = os.path.join(root, rel_dst)
+        if os.path.lexists(dst):
+            counts['collision'] += 1
+            print(f"COLLISION, skipping: {name} (its name is taken in {os.path.join(SCREENSHOTS_DIR, sub)})",
+                  file=sys.stderr)
+            continue
+        if not dry_run:
+            try:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                os.rename(full, dst)
+            except OSError as e:
+                counts['failed'] += 1
+                print(f"FAILED {name}: {e}", file=sys.stderr)
+                continue
+        counts[_category_key(sub)] += 1
+        print(f"{verb} ({label}): {name} -> {rel_dst}")
     return dict(counts)
 
 
@@ -3444,7 +3653,7 @@ def append_audit_log(xlsx: str, started: datetime.datetime, runs: list) -> None:
 # in the root the other phases no longer see them).
 PHASE_ORDER = ('fix_extensions', 'move_junk', 'move_incomplete', 'quarantine_ads', 'convert_bmp', 'convert_webp',
                'fill_blanks', 'convert_png',
-               'move_thumbnails', 'move_screenshots', 'read_screenshots', 'apply_moves', 'compare_collisions', 'visual_compare', 'sync_timestamps', 'flatten',
+               'move_thumbnails', 'move_screenshots', 'read_screenshots', 'categorize_screenshots', 'apply_moves', 'compare_collisions', 'visual_compare', 'sync_timestamps', 'flatten',
                'opposite_type', 'other_year', 'find_plists', 'final_check')
 ALL_PHASES = ('fix_extensions', 'move_junk', 'move_incomplete', 'fill_blanks', 'convert_png', 'sync_timestamps')
 # Phases that only report. Every other phase changes files, and only when
@@ -3523,6 +3732,8 @@ def _run_phase(phase: str, args) -> dict:
         return move_screenshots(args.root, dry_run)
     if phase == 'read_screenshots':
         return read_screenshots(args.root, dry_run)
+    if phase == 'categorize_screenshots':
+        return categorize_screenshots(args.root, dry_run)
     if phase == 'move_incomplete':
         return move_incomplete(args.root, dry_run)
     if phase == 'quarantine_ads':
@@ -3606,6 +3817,7 @@ def main(argv=None):
     ap.add_argument('--move-screenshots', action='store_true', help='Move every screenshot (PNG, JPEG or HEIC with no camera info, named as phones and computers name screenshots, such as Screenshot_20231220-142355.png or Screen Shot 2023-12-20 at 2.23.55 PM.png, or tagged "Screenshot" as iPhone screenshots are) that already has a Date Taken from the root and every subfolder straight into a _screenshots folder, with no subfolders. One with no Date Taken yet is left where it is and listed: run --fill-blanks first. Nothing is deleted. Not part of --all; add it to include it, and it runs after --fill-blanks.')
     ap.add_argument('--sort-pictures', action='store_true', help='Shorthand for --move-screenshots --move-thumbnails: sort screenshots into _screenshots and thumbnails into _thumbnails. Not part of --all; add it to include it.')
     ap.add_argument('--read-screenshots', action='store_true', help='Read the text in every picture in _screenshots with the OCR built into Windows, on this PC with no internet connection, and save it in _screenshots/ScreenshotText.csv with a row for each screenshot (name, text, date read). A screenshot already in that file and unchanged since is skipped, so a second run only reads new ones. One with no text gets an empty row; one that cannot be read is listed as FAILED and does not stop the run. The screenshots are not changed or moved. Not part of --all; add it to include it, and it runs after --move-screenshots.')
+    ap.add_argument('--categorize-screenshots', action='store_true', help='Move each screenshot in _screenshots into a folder for its category inside _screenshots, using the text --read-screenshots saved: Parenting, SelfHelp, Food, Coupons, TextMessages, Health, LooksLikePhoto, SecurityCamera, Weather, and FacebookPosts, checked in that order, so one that fits more than one goes into the first. One that fits none stays in _screenshots and is listed as UNCATEGORIZED; one whose text has not been read yet stays and is listed as LEFT. A name already taken in the category folder is a COLLISION and the file stays. Nothing is deleted. Not part of --all; add it to include it, and it runs after --read-screenshots.')
     ap.add_argument('--apply', action='store_true', help='Make the changes. Without it, every phase that writes, converts, moves, renames or deletes files only lists what it would do, and changes nothing.')
     ap.add_argument('--dry-run', action='store_true', help='Preview without changing anything. This is the default; the option is kept so older command lines still work. Cannot be combined with --apply.')
     ap.add_argument('--xlsx', help='Audit workbook filename (relative to root). Defaults to <root folder name>_<photos|videos>_media_audit_<today>.xlsx (2014_videos_media_audit_2026-10-07.xlsx), so each folder and each day gets its own workbook. Every run appends what it did to the Run log and Run counts sheets.')

@@ -22,6 +22,7 @@ CHANGING = {
     'move_thumbnails': '--move-thumbnails',
     'move_screenshots': '--move-screenshots',
     'read_screenshots': '--read-screenshots',
+    'categorize_screenshots': '--categorize-screenshots',
     'move_incomplete': '--move-incomplete',
     'quarantine_ads': '--quarantine-ads',
     'fill_blanks': '--fill-blanks',
@@ -53,6 +54,12 @@ def build(root):
     make_image(day / 'Screenshot_20200101-120000.jpg',
                taken=datetime.datetime(2020, 1, 1, 12, 0, 0))                   # screenshot
     make_image(root / '_screenshots' / 'Screenshot_20191231-120000.png', fmt='PNG')  # read text
+    read = root / '_screenshots' / 'Screenshot_20191230-120000.png'               # categorize
+    make_image(read, fmt='PNG')
+    size, modified = organize._screenshot_stamp(str(read))
+    organize._write_screenshot_text(str(root / '_screenshots' / organize.SCREENSHOT_TEXT_CSV), {
+        read.name.lower(): {'Name': read.name, 'Text': 'Weather forecast', 'Date read': '2020-01-01 12:00:00',
+                            'Size': size, 'Modified': modified}})
     (root / 'media_audit_2019-05-05.xlsx').write_bytes(b'old workbook')          # final check renames
     (root / 'Empty' / 'Inner').mkdir(parents=True)                               # flatten sets aside
 
