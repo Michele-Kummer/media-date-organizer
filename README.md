@@ -326,4 +326,6 @@ MIT. See [LICENSE](LICENSE).
   Built by <strong>SK | SkyOrbit</strong>, Michele Kummer
 </p>
 
+The SK | SkyOrbit name and logo are © 2026 SK | SkyOrbit. All rights reserved.
+<br>
 The SK | SkyOrbit name and logo are not covered by the MIT license.
